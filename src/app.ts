@@ -1,16 +1,16 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import type { Shard } from './db.js';
 import { createRateLimitMiddleware } from './rateLimit.js';
 import { shardIndexForKey } from './sharding.js';
 import {
-  findUnknownField,
-  hasControlCharacters,
+  isValidRecordId,
   isValidReportId,
   MAX_RECORD_BODY_BYTES,
-  MAX_REPORT_AREA_LENGTH,
   MAX_REPORT_BODY_BYTES,
-  readJsonObject,
+  parseRecordInput,
+  parseReportInput,
+  readValidatedJson,
 } from './validation.js';
 
 interface RecordRow {
@@ -60,16 +60,22 @@ interface ApiReport {
   shard: ShardMeta;
 }
 
-const REPORT_TYPES = new Set([
-  'jam',
-  'police',
-  'accident',
-  'hazard',
-  'construction',
-  'fuel',
-  'pothole',
-  'closure',
-]);
+/** Origines navigateur autorisées : site GitHub Pages, aperçus Freebuff et développement local. */
+const ALLOWED_ORIGIN_PATTERNS = [
+  /^https:\/\/grungyyt\.github\.io$/,
+  /^https:\/\/goodny-gps-[a-z0-9-]+\.freebuff\.site$/,
+  /^https?:\/\/localhost(?::\d+)?$/,
+  /^https?:\/\/127\.0\.0\.1(?::\d+)?$/,
+];
+
+function isAllowedOrigin(origin: string): boolean {
+  return ALLOWED_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin));
+}
+
+export interface AppOptions {
+  /** Résolveur d'adresse client fourni par l'adaptateur (Worker ou Node). */
+  getClientIp?: (c: Context) => string;
+}
 
 /** Durée de vie d'un signalement : 24 heures après sa création. */
 export const REPORT_TTL_HOURS = 24;
@@ -146,7 +152,7 @@ async function probeShard(shard: Shard) {
   }
 }
 
-export function createApp(shards: Shard[]): Hono {
+export function createApp(shards: Shard[], options: AppOptions = {}): Hono {
   if (shards.length === 0) {
     throw new Error('Au moins un serveur Neon est requis.');
   }
@@ -156,12 +162,21 @@ export function createApp(shards: Shard[]): Hono {
   app.use(
     '*',
     cors({
-      origin: '*',
-      allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+      origin: (origin) => (origin && isAllowedOrigin(origin) ? origin : null),
+      allowMethods: ['GET', 'HEAD', 'POST', 'DELETE', 'OPTIONS'],
       allowHeaders: ['Content-Type'],
+      exposeHeaders: [
+        'RateLimit-Limit',
+        'RateLimit-Remaining',
+        'RateLimit-Reset',
+        'Retry-After',
+      ],
     }),
   );
-  app.use('*', createRateLimitMiddleware(shards));
+  app.use(
+    '*',
+    createRateLimitMiddleware(shards, options.getClientIp ?? (() => 'unknown')),
+  );
 
   app.onError((error, c) => {
     console.error(error);
@@ -212,61 +227,10 @@ export function createApp(shards: Shard[]): Hono {
   });
 
   app.post('/records', async (c) => {
-    const parsed = await readJsonObject(c, MAX_RECORD_BODY_BYTES);
+    const parsed = await readValidatedJson(c, MAX_RECORD_BODY_BYTES, parseRecordInput);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
-    const input = parsed.value;
-
-    const unknownField = findUnknownField(input, ['id', 'kind', 'payload']);
-    if (unknownField) {
-      return c.json({ error: `Champ inconnu : « ${unknownField} ».` }, 400);
-    }
-
-    let id: string;
-    if (input.id === undefined) {
-      id = crypto.randomUUID();
-    } else if (typeof input.id === 'string') {
-      const trimmedId = input.id.trim();
-      if (
-        hasControlCharacters(input.id) ||
-        trimmedId.length === 0 ||
-        trimmedId.length > 128
-      ) {
-        return c.json(
-          {
-            error:
-              '« id » doit être une chaîne de 1 à 128 caractères sans caractères de contrôle.',
-          },
-          400,
-        );
-      }
-      id = trimmedId;
-    } else {
-      return c.json({ error: '« id » doit être une chaîne de 1 à 128 caractères.' }, 400);
-    }
-
-    let kind = 'generic';
-    if (input.kind !== undefined) {
-      if (typeof input.kind !== 'string') {
-        return c.json({ error: '« kind » doit être une chaîne de 1 à 64 caractères.' }, 400);
-      }
-      const trimmedKind = input.kind.trim();
-      if (
-        hasControlCharacters(input.kind) ||
-        trimmedKind.length === 0 ||
-        trimmedKind.length > 64
-      ) {
-        return c.json(
-          {
-            error:
-              '« kind » doit être une chaîne de 1 à 64 caractères sans caractères de contrôle.',
-          },
-          400,
-        );
-      }
-      kind = trimmedKind;
-    }
-
-    const payload = input.payload === undefined ? {} : input.payload;
+    const { kind, payload } = parsed.value;
+    const id = parsed.value.id ?? crypto.randomUUID();
     const shard = shards[shardIndexForKey(id, shards.length)]!;
     try {
       const result = await shard.pool.query<RecordRow>(
@@ -323,7 +287,7 @@ export function createApp(shards: Shard[]): Hono {
 
   app.get('/records/:id', async (c) => {
     const id = c.req.param('id');
-    if (!id || id.length > 128 || hasControlCharacters(id)) {
+    if (!id || !isValidRecordId(id)) {
       return c.json({ error: 'Identifiant invalide.' }, 400);
     }
     const shard = shards[shardIndexForKey(id, shards.length)]!;
@@ -345,7 +309,7 @@ export function createApp(shards: Shard[]): Hono {
 
   app.delete('/records/:id', async (c) => {
     const id = c.req.param('id');
-    if (!id || id.length > 128 || hasControlCharacters(id)) {
+    if (!id || !isValidRecordId(id)) {
       return c.json({ error: 'Identifiant invalide.' }, 400);
     }
     const shard = shards[shardIndexForKey(id, shards.length)]!;
@@ -401,47 +365,9 @@ export function createApp(shards: Shard[]): Hono {
   });
 
   app.post('/reports', async (c) => {
-    const parsed = await readJsonObject(c, MAX_REPORT_BODY_BYTES);
+    const parsed = await readValidatedJson(c, MAX_REPORT_BODY_BYTES, parseReportInput);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
-    const input = parsed.value;
-
-    const unknownField = findUnknownField(input, ['type', 'lat', 'lng', 'area']);
-    if (unknownField) {
-      return c.json({ error: `Champ inconnu : « ${unknownField} ».` }, 400);
-    }
-
-    if (typeof input.type !== 'string' || !REPORT_TYPES.has(input.type)) {
-      return c.json({ error: 'Type de signalement inconnu.' }, 400);
-    }
-    const lat = input.lat;
-    const lng = input.lng;
-    if (typeof lat !== 'number' || !Number.isFinite(lat) || lat < -90 || lat > 90) {
-      return c.json({ error: '« lat » doit être une latitude valide entre -90 et 90.' }, 400);
-    }
-    if (typeof lng !== 'number' || !Number.isFinite(lng) || lng < -180 || lng > 180) {
-      return c.json({ error: '« lng » doit être une longitude valide entre -180 et 180.' }, 400);
-    }
-
-    let area = 'Près de vous';
-    if (input.area !== undefined) {
-      if (typeof input.area !== 'string') {
-        return c.json({ error: '« area » doit être une chaîne non vide.' }, 400);
-      }
-      if (hasControlCharacters(input.area)) {
-        return c.json({ error: '« area » contient des caractères interdits.' }, 400);
-      }
-      const cleanedArea = input.area.trim().replace(/\s+/g, ' ');
-      if (cleanedArea.length === 0) {
-        return c.json({ error: '« area » doit être une chaîne non vide.' }, 400);
-      }
-      if (cleanedArea.length > MAX_REPORT_AREA_LENGTH) {
-        return c.json(
-          { error: `« area » doit contenir au maximum ${MAX_REPORT_AREA_LENGTH} caractères.` },
-          400,
-        );
-      }
-      area = cleanedArea;
-    }
+    const { type, lat, lng, area } = parsed.value;
 
     const id = `report-${crypto.randomUUID()}`;
     const shard = shards[shardIndexForKey(id, shards.length)]!;
@@ -450,7 +376,7 @@ export function createApp(shards: Shard[]): Hono {
       `INSERT INTO reports (id, type, lat, lng, area, confirmations, expires_at)
        VALUES ($1, $2, $3, $4, $5, 1, now() + ($6 * interval '1 hour'))
        RETURNING ${REPORT_COLUMNS}`,
-      [id, input.type, lat, lng, area, REPORT_TTL_HOURS],
+      [id, type, lat, lng, area, REPORT_TTL_HOURS],
     );
     return c.json({ report: toApiReport(shardMeta(shard), result.rows[0]!) }, 201);
   });

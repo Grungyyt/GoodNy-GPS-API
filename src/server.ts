@@ -1,10 +1,13 @@
 import { serve } from '@hono/node-server';
+import { getConnInfo } from '@hono/node-server/conninfo';
 import { cleanupExpiredReports, createApp } from './app.js';
 import { config } from './config.js';
 import { createShards } from './db.js';
 
 const shards = createShards();
-const app = createApp(shards);
+const app = createApp(shards, {
+  getClientIp: (c) => getConnInfo(c).remote.address ?? 'unknown',
+});
 
 // Purge régulière des signalements de plus de 24 h, même sans requête entrante.
 void cleanupExpiredReports(shards);

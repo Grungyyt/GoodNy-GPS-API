@@ -53,7 +53,9 @@ export function createWorkerApp(env: WorkerEnv) {
       env.SHARD_2_DATABASE_URL!,
     ),
   ];
-  return createApp(shards);
+  return createApp(shards, {
+    getClientIp: (c) => c.req.header('cf-connecting-ip')?.trim() || 'unknown',
+  });
 }
 
 export default {

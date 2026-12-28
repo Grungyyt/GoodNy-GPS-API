@@ -40,12 +40,18 @@ Le même code de routes tourne :
   par IP hachée (SHA-256) et par type d’action : lecture `120` requêtes/min, création
   `15` requêtes/5 min, confirmation ou retrait `60` requêtes/min. Au-delà, la réponse est
   `429` avec `Retry-After` et les en-têtes `RateLimit-Limit`, `RateLimit-Remaining` et
-  `RateLimit-Reset`. Les IPv6 sont regroupées par préfixe `/64`. Les lignes de plus d’une
-  heure sont purgées au plus une fois par minute et par instance.
+  `RateLimit-Reset`. Les IPv6 sont regroupées par préfixe `/64`. Le Worker lit
+  `CF-Connecting-IP` et le serveur Node lit l’adresse de la socket, sans faire confiance
+  aux en-têtes de proxy. Si le compteur est indisponible, l’API répond `503`. Les lignes
+  de plus d’une heure sont purgées au plus une fois par minute et par instance.
 - **Validation renforcée** : les corps JSON doivent être déclarés `application/json` et
   sont limités à 4 Ko pour les signalements et 64 Ko pour les enregistrements. Les champs
-  inconnus et les caractères de contrôle sont refusés ; `area` est limitée à 160
-  caractères ; les identifiants de signalement doivent avoir le format `report-<uuid>`.
+  inconnus et les caractères de contrôle sont refusés ; `area` est ramenée à 160
+  caractères au maximum ; les identifiants de signalement doivent avoir le format
+  `report-<uuid>`.
+- **CORS** : les requêtes navigateur sont acceptées depuis le site GitHub Pages, les
+  aperçus Freebuff (`goodny-gps-*.freebuff.site`) et le développement local
+  (`localhost`).
 - **Résilience** : `GET /health` teste les deux bases, renvoie le nombre de signalements
   actifs et `503` si l’une ne répond pas.
 
@@ -194,9 +200,10 @@ ce manifeste. L’environnement `production` du site API est publié.
 
 ## Limites actuelles
 
-- L’API est publique, sans authentification, avec CORS ouvert à toutes les origines. La
-  limite de débit par IP et la validation stricte réduisent les abus, mais une vérification
-  de jeton reste nécessaire avant d’y stocker des données privées.
+- L’API est publique, sans authentification. CORS accepte le site GitHub Pages, les
+  aperçus Freebuff et le développement local. La limite de débit par IP et la validation
+  stricte réduisent les abus, mais une vérification de jeton reste nécessaire avant d’y
+  stocker des données privées.
 - La répartition se fait à l’écriture par hachage de l’identifiant ; il n’y a pas de
   rééquilibrage automatique des enregistrements déjà écrits. La purge des signalements
   expirés côté Worker est opportuniste (à chaque lecture ou création).

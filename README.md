@@ -25,8 +25,9 @@ Le même code de routes tourne :
   réutilise les mêmes routes que le serveur Node.
 - **Schéma** : chaque serveur contient les tables `records` (`id`, `kind`, `payload` JSONB,
   `created_at`, `updated_at`), `reports` (`id`, `type`, `lat`, `lng`, `area`,
-  `confirmations`, `created_at`, `updated_at`, `expires_at`) et `schema_migrations`. Les
-  migrations SQL sont dans `migrations/`.
+  `confirmations`, `created_at`, `updated_at`, `expires_at`), `rate_limits` (`bucket`,
+  `window_start`, `count`, `updated_at`) et `schema_migrations`. Les migrations SQL sont
+  dans `migrations/`.
 - **Répartition** : `POST /records` et `POST /reports` hachent l’identifiant et écrivent sur
   un seul serveur. Les lectures et suppressions par identifiant visent le même serveur.
   `GET /records` et `GET /reports` interrogent les deux serveurs puis fusionnent les
@@ -35,6 +36,16 @@ Le même code de routes tourne :
   jamais la durée. Les signalements expirés sont ignorés par `GET /reports`, purgés à chaque
   `GET`/`POST /reports`, au démarrage de l’API Node et toutes les 5 minutes par un minuteur
   Node. Confirmer ou supprimer un signalement expiré renvoie `404` et supprime la ligne.
+- **Limite de débit** : compteurs partagés dans la table `rate_limits` des Neon, une ligne
+  par IP hachée (SHA-256) et par type d’action : lecture `120` requêtes/min, création
+  `15` requêtes/5 min, confirmation ou retrait `60` requêtes/min. Au-delà, la réponse est
+  `429` avec `Retry-After` et les en-têtes `RateLimit-Limit`, `RateLimit-Remaining` et
+  `RateLimit-Reset`. Les IPv6 sont regroupées par préfixe `/64`. Les lignes de plus d’une
+  heure sont purgées au plus une fois par minute et par instance.
+- **Validation renforcée** : les corps JSON doivent être déclarés `application/json` et
+  sont limités à 4 Ko pour les signalements et 64 Ko pour les enregistrements. Les champs
+  inconnus et les caractères de contrôle sont refusés ; `area` est limitée à 160
+  caractères ; les identifiants de signalement doivent avoir le format `report-<uuid>`.
 - **Résilience** : `GET /health` teste les deux bases, renvoie le nombre de signalements
   actifs et `503` si l’une ne répond pas.
 
@@ -134,7 +145,8 @@ caractères. Réponse `201` :
 
 `POST /reports/:id/confirm` renvoie le signalement avec `confirmations` incrémenté.
 `DELETE /reports/:id` renvoie `{ "deleted": true, "id": "...", "shard": { ... } }`. Un
-signalement expiré ou inconnu renvoie `404` (`Report introuvable ou expiré.`).
+signalement expiré ou inconnu renvoie `404` (`Report introuvable ou expiré.`). Un corps
+invalide renvoie `400`, `413` ou `415`, et un dépassement de limite renvoie `429`.
 
 ```bash
 curl -s http://localhost:8787/health
@@ -164,12 +176,16 @@ ce manifeste. L’environnement `production` du site API est publié.
 
 ## Vérification effectuée
 
-- `npm run migrate` : `001_create_records.sql` et `002_create_reports.sql` appliqués sur
-  `shard-1` et `shard-2`.
+- `npm run migrate` : `001_create_records.sql`, `002_create_reports.sql` et
+  `003_create_rate_limits.sql` appliqués sur `shard-1` et `shard-2`.
 - `npm run build` (Node) et `npm run build:worker` (Worker) : OK.
 - `GET /health` sur le Worker public de production : `200`, `shard-1` et `shard-2` en `status: "ok"`.
 - Test réel Worker + Neon : création `201` (shard 1, TTL 24 h), liste `200`, confirmation
   `200` (`confirmations: 2`, `expiresAt` inchangé), suppression `200`, puis `404`.
+- Test réel API Node + Neon de la protection : création/confirmation/suppression OK ;
+  corps non JSON `415`, corps trop gros `413`, JSON invalide, champ inconnu, `area` trop
+  longue ou avec caractère de contrôle, coordonnées invalides et identifiant invalide `400` ;
+  15 créations sous la limite puis 16e en `429` avec `Retry-After`, lecture toujours `200`.
 - Test réel API Node + Neon : création, confirmation, validation `400`, suppression
   `200`/`404`/`404`, signal expiré exclu de la liste, confirmation expirée `404` et ligne
   supprimée, aucun signalement de test restant.
@@ -178,9 +194,9 @@ ce manifeste. L’environnement `production` du site API est publié.
 
 ## Limites actuelles
 
-- L’API est publique, sans authentification, avec CORS ouvert à toutes les origines.
-  Ajouter une vérification de jeton et une limitation de débit avant d’y stocker des données
-  privées ou en cas d’abus.
+- L’API est publique, sans authentification, avec CORS ouvert à toutes les origines. La
+  limite de débit par IP et la validation stricte réduisent les abus, mais une vérification
+  de jeton reste nécessaire avant d’y stocker des données privées.
 - La répartition se fait à l’écriture par hachage de l’identifiant ; il n’y a pas de
   rééquilibrage automatique des enregistrements déjà écrits. La purge des signalements
   expirés côté Worker est opportuniste (à chaque lecture ou création).

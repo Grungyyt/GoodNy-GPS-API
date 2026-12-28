@@ -3,12 +3,14 @@
     "@hono/node-server": "^2.2.0",
     "@neon/config": "^1.20.0",
     "@neon/env": "^2.2.1",
+    "@neondatabase/serverless": "^1.2.2",
     "hono": "^5.0.6",
     "pg": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
+    "esbuild": "^0.28.2",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   },
@@ -20,6 +22,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.json",
+    "build:worker": "esbuild src/worker.ts --bundle --format=esm --platform=browser --conditions=workerd,worker,browser --target=es2022 --outfile=dist-worker/worker.js",
     "start": "node dist/src/server.js",
     "migrate": "tsx scripts/migrate.ts"
   }

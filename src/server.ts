@@ -1,10 +1,19 @@
 import { serve } from '@hono/node-server';
-import { createApp } from './app.js';
+import { cleanupExpiredReports, createApp } from './app.js';
 import { config } from './config.js';
 import { createShards } from './db.js';
 
 const shards = createShards();
 const app = createApp(shards);
+
+// Purge régulière des signalements de plus de 24 h, même sans requête entrante.
+void cleanupExpiredReports(shards);
+const cleanupTimer = setInterval(() => {
+  void cleanupExpiredReports(shards).catch((error) => {
+    console.error('Purge des signalements expirés impossible :', error);
+  });
+}, 5 * 60 * 1000);
+cleanupTimer.unref();
 
 const server = serve(
   {

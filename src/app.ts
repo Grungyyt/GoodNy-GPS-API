@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { Shard } from './db.js';
@@ -10,6 +9,18 @@ interface RecordRow {
   payload: unknown;
   created_at: Date | string;
   updated_at: Date | string;
+}
+
+interface ReportRow {
+  id: string;
+  type: string;
+  lat: number;
+  lng: number;
+  area: string;
+  confirmations: number;
+  created_at: Date | string;
+  updated_at: Date | string;
+  expires_at: Date | string;
 }
 
 interface ShardMeta {
@@ -26,6 +37,36 @@ interface ApiRecord {
   shard: ShardMeta;
 }
 
+interface ApiReport {
+  id: string;
+  type: string;
+  lat: number;
+  lng: number;
+  area: string;
+  confirmations: number;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+  shard: ShardMeta;
+}
+
+const REPORT_TYPES = new Set([
+  'jam',
+  'police',
+  'accident',
+  'hazard',
+  'construction',
+  'fuel',
+  'pothole',
+  'closure',
+]);
+
+/** Durée de vie d'un signalement : 24 heures après sa création. */
+export const REPORT_TTL_HOURS = 24;
+
+const REPORT_COLUMNS =
+  'id, type, lat, lng, area, confirmations, created_at, updated_at, expires_at';
+
 function isoDate(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
@@ -41,8 +82,30 @@ function toApiRecord(shard: ShardMeta, row: RecordRow): ApiRecord {
   };
 }
 
+function toApiReport(shard: ShardMeta, row: ReportRow): ApiReport {
+  return {
+    id: row.id,
+    type: row.type,
+    lat: Number(row.lat),
+    lng: Number(row.lng),
+    area: row.area,
+    confirmations: Number(row.confirmations),
+    createdAt: isoDate(row.created_at),
+    updatedAt: isoDate(row.updated_at),
+    expiresAt: isoDate(row.expires_at),
+    shard,
+  };
+}
+
 function shardMeta(shard: Shard): ShardMeta {
   return { name: shard.name, projectId: shard.projectId };
+}
+
+/** Supprime les signalements expirés sur tous les serveurs. */
+export async function cleanupExpiredReports(shards: Shard[]): Promise<void> {
+  await Promise.allSettled(
+    shards.map((shard) => shard.pool.query('DELETE FROM reports WHERE expires_at <= now()')),
+  );
 }
 
 async function probeShard(shard: Shard) {
@@ -51,11 +114,15 @@ async function probeShard(shard: Shard) {
     const result = await shard.pool.query<{ total: string }>(
       'SELECT count(*)::text AS total FROM records',
     );
+    const reports = await shard.pool.query<{ total: string }>(
+      'SELECT count(*)::text AS total FROM reports WHERE expires_at > now()',
+    );
     return {
       ...shardMeta(shard),
       status: 'ok' as const,
       latencyMs: Math.round(performance.now() - startedAt),
       records: Number(result.rows[0]?.total ?? 0),
+      reports: Number(reports.rows[0]?.total ?? 0),
     };
   } catch (error) {
     return {
@@ -63,6 +130,7 @@ async function probeShard(shard: Shard) {
       status: 'error' as const,
       latencyMs: Math.round(performance.now() - startedAt),
       records: null,
+      reports: null,
       error: error instanceof Error ? error.message : 'Erreur inconnue',
     };
   }
@@ -93,8 +161,9 @@ export function createApp(shards: Shard[]): Hono {
     c.json({
       name: 'GoodNy GPS API',
       description:
-        'Répartit les enregistrements entre plusieurs serveurs Neon par hachage de leur identifiant.',
+        'Répartit les enregistrements et les signalements entre plusieurs serveurs Neon par hachage de leur identifiant. Les signalements expirent après 24 heures.',
       shards: shards.length,
+      reportTtlHours: REPORT_TTL_HOURS,
       endpoints: {
         health: 'GET /health',
         shards: 'GET /shards',
@@ -102,6 +171,10 @@ export function createApp(shards: Shard[]): Hono {
         get: 'GET /records/:id',
         list: 'GET /records?limit=50',
         delete: 'DELETE /records/:id',
+        reports: 'GET /reports',
+        createReport: 'POST /reports',
+        confirmReport: 'POST /reports/:id/confirm',
+        deleteReport: 'DELETE /reports/:id',
       },
     }),
   );
@@ -141,7 +214,7 @@ export function createApp(shards: Shard[]): Hono {
 
     let id: string;
     if (input.id === undefined) {
-      id = randomUUID();
+      id = crypto.randomUUID();
     } else if (
       typeof input.id === 'string' &&
       input.id.trim().length > 0 &&
@@ -154,7 +227,11 @@ export function createApp(shards: Shard[]): Hono {
 
     let kind = 'generic';
     if (input.kind !== undefined) {
-      if (typeof input.kind !== 'string' || input.kind.trim().length === 0 || input.kind.trim().length > 64) {
+      if (
+        typeof input.kind !== 'string' ||
+        input.kind.trim().length === 0 ||
+        input.kind.trim().length > 64
+      ) {
         return c.json({ error: '« kind » doit être une chaîne de 1 à 64 caractères.' }, 400);
       }
       kind = input.kind.trim();
@@ -209,10 +286,7 @@ export function createApp(shards: Shard[]): Hono {
 
     const records = perShard
       .flat()
-      .sort(
-        (a, b) =>
-          b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
-      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
       .slice(0, limit);
 
     return c.json({ count: records.length, limit, records });
@@ -249,6 +323,124 @@ export function createApp(shards: Shard[]): Hono {
     if (result.rowCount === 0) {
       return c.json(
         { error: 'Enregistrement introuvable sur le serveur assigné.', shard: shard.name },
+        404,
+      );
+    }
+    return c.json({ deleted: true, id, shard: shardMeta(shard) });
+  });
+
+  // --- Signalements communautaires (expiration automatique après 24 h) ---
+
+  app.get('/reports', async (c) => {
+    const rawLimit = c.req.query('limit');
+    let limit = 100;
+    if (rawLimit !== undefined) {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+        return c.json({ error: '« limit » doit être un entier entre 1 et 200.' }, 400);
+      }
+      limit = parsed;
+    }
+
+    // Purge opportuniste : les signalements de plus de 24 h sont supprimés.
+    await cleanupExpiredReports(shards);
+
+    const perShard = await Promise.all(
+      shards.map(async (shard) => {
+        const result = await shard.pool.query<ReportRow>(
+          `SELECT ${REPORT_COLUMNS}
+           FROM reports
+           WHERE expires_at > now()
+           ORDER BY created_at DESC, id DESC
+           LIMIT $1`,
+          [limit],
+        );
+        return result.rows.map((row) => toApiReport(shardMeta(shard), row));
+      }),
+    );
+
+    const reports = perShard
+      .flat()
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
+      .slice(0, limit);
+
+    return c.json({ count: reports.length, limit, ttlHours: REPORT_TTL_HOURS, reports });
+  });
+
+  app.post('/reports', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Corps JSON invalide.' }, 400);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Le corps doit être un objet JSON.' }, 400);
+    }
+    const input = body as Record<string, unknown>;
+
+    if (typeof input.type !== 'string' || !REPORT_TYPES.has(input.type)) {
+      return c.json({ error: 'Type de signalement inconnu.' }, 400);
+    }
+    const lat = typeof input.lat === 'number' ? input.lat : Number.NaN;
+    const lng = typeof input.lng === 'number' ? input.lng : Number.NaN;
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+      return c.json({ error: '« lat » doit être une latitude valide entre -90 et 90.' }, 400);
+    }
+    if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+      return c.json({ error: '« lng » doit être une longitude valide entre -180 et 180.' }, 400);
+    }
+
+    let area = 'Près de vous';
+    if (input.area !== undefined) {
+      if (typeof input.area !== 'string' || input.area.trim().length === 0) {
+        return c.json({ error: '« area » doit être une chaîne non vide.' }, 400);
+      }
+      area = input.area.trim().slice(0, 120);
+    }
+
+    const id = `report-${crypto.randomUUID()}`;
+    const shard = shards[shardIndexForKey(id, shards.length)]!;
+    await cleanupExpiredReports(shards);
+    const result = await shard.pool.query<ReportRow>(
+      `INSERT INTO reports (id, type, lat, lng, area, confirmations, expires_at)
+       VALUES ($1, $2, $3, $4, $5, 1, now() + ($6 * interval '1 hour'))
+       RETURNING ${REPORT_COLUMNS}`,
+      [id, input.type, lat, lng, area, REPORT_TTL_HOURS],
+    );
+    return c.json({ report: toApiReport(shardMeta(shard), result.rows[0]!) }, 201);
+  });
+
+  app.post('/reports/:id/confirm', async (c) => {
+    const id = c.req.param('id');
+    if (!id) return c.json({ error: 'Identifiant manquant.' }, 400);
+    const shard = shards[shardIndexForKey(id, shards.length)]!;
+    const result = await shard.pool.query<ReportRow>(
+      `UPDATE reports
+       SET confirmations = confirmations + 1, updated_at = now()
+       WHERE id = $1 AND expires_at > now()
+       RETURNING ${REPORT_COLUMNS}`,
+      [id],
+    );
+    const row = result.rows[0];
+    if (!row) {
+      await shard.pool.query('DELETE FROM reports WHERE id = $1 AND expires_at <= now()', [id]);
+      return c.json({ error: 'Signalement expiré ou introuvable.' }, 404);
+    }
+    return c.json({ report: toApiReport(shardMeta(shard), row) });
+  });
+
+  app.delete('/reports/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!id) return c.json({ error: 'Identifiant manquant.' }, 400);
+    const shard = shards[shardIndexForKey(id, shards.length)]!;
+    const result = await shard.pool.query<{ id: string }>(
+      'DELETE FROM reports WHERE id = $1 RETURNING id',
+      [id],
+    );
+    if (result.rowCount === 0) {
+      return c.json(
+        { error: 'Signalement introuvable sur le serveur assigné.', shard: shard.name },
         404,
       );
     }

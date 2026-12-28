@@ -1,9 +1,15 @@
 # GoodNy GPS API
 
-API HTTP Node.js (Hono + `node-postgres`) qui répartit des enregistrements JSON entre
-plusieurs serveurs Neon Postgres. La répartition est déterministe : un hachage FNV-1a
-de l'identifiant de l'enregistrement choisit le serveur. Le même identifiant tombe donc
-toujours sur le même serveur, sans table d'annuaire.
+API HTTP (Hono) qui répartit des enregistrements JSON et des **signalements communautaires**
+entre deux serveurs Neon Postgres. La répartition est déterministe : un hachage FNV-1a de
+l’identifiant choisit le serveur, donc le même identifiant tombe toujours sur le même
+serveur, sans table d’annuaire.
+
+Le même code de routes tourne :
+
+- en **Node.js** (`pg`, pool de connexions) pour le développement et un hébergement longue
+  durée ;
+- en **Cloudflare Worker** (`@neondatabase/serverless`, requêtes HTTP) pour le site public.
 
 | Shard | Projet Neon | Branche | Variables locales |
 | --- | --- | --- | --- |
@@ -12,18 +18,25 @@ toujours sur le même serveur, sans table d'annuaire.
 
 ## Fonctionnement
 
-- **Driver** : `pg` (node-postgres), recommandé pour un serveur Node longue durée. Un pool
-  de 5 connexions est créé au démarrage pour chaque serveur Neon et réutilisé par toutes
-  les requêtes. Les migrations utilisent la connexion directe non poolée
-  (`DATABASE_URL_UNPOOLED`), comme recommandé par Neon.
-- **Schéma** : chaque serveur contient la table `records` (`id`, `kind`, `payload` JSONB,
-  `created_at`, `updated_at`) et `schema_migrations`. Les migrations SQL sont dans
-  `migrations/`.
-- **Répartition** : `POST /records` hache l'identifiant et écrit sur un seul serveur.
-  `GET /records/:id` et `DELETE /records/:id` visent le même serveur. `GET /records`
-  interroge les deux serveurs puis fusionne les résultats.
-- **Résilience** : `GET /health` teste les deux bases et renvoie `503` si l'une ne répond
-  pas.
+- **Driver Node** : `pg` (node-postgres). Un pool de 5 connexions est créé au démarrage pour
+  chaque serveur Neon et réutilisé par toutes les requêtes. Les migrations utilisent la
+  connexion directe non poolée (`DATABASE_URL_UNPOOLED`), comme recommandé par Neon.
+- **Driver Worker** : `@neondatabase/serverless` en HTTP, sans pool ni `pg`. Le Worker
+  réutilise les mêmes routes que le serveur Node.
+- **Schéma** : chaque serveur contient les tables `records` (`id`, `kind`, `payload` JSONB,
+  `created_at`, `updated_at`), `reports` (`id`, `type`, `lat`, `lng`, `area`,
+  `confirmations`, `created_at`, `updated_at`, `expires_at`) et `schema_migrations`. Les
+  migrations SQL sont dans `migrations/`.
+- **Répartition** : `POST /records` et `POST /reports` hachent l’identifiant et écrivent sur
+  un seul serveur. Les lectures et suppressions par identifiant visent le même serveur.
+  `GET /records` et `GET /reports` interrogent les deux serveurs puis fusionnent les
+  résultats.
+- **Signalements 24 h** : `expires_at = created_at + 24 h`, fixe ; une confirmation n’allonge
+  jamais la durée. Les signalements expirés sont ignorés par `GET /reports`, purgés à chaque
+  `GET`/`POST /reports`, au démarrage de l’API Node et toutes les 5 minutes par un minuteur
+  Node. Confirmer ou supprimer un signalement expiré renvoie `404` et supprime la ligne.
+- **Résilience** : `GET /health` teste les deux bases, renvoie le nombre de signalements
+  actifs et `503` si l’une ne répond pas.
 
 ## Configuration Neon
 
@@ -46,7 +59,7 @@ npm run build
 npm start
 ```
 
-Variables lues par l'API :
+Variables lues par l’API :
 
 | Variable | Rôle |
 | --- | --- |
@@ -54,27 +67,33 @@ Variables lues par l'API :
 | `DATABASE_URL_UNPOOLED` dans `.env.local` | Connexion directe du shard 1 (migrations) |
 | `DATABASE_URL` dans `.env.shard2.local` | Connexion poolée du shard 2 |
 | `DATABASE_URL_UNPOOLED` dans `.env.shard2.local` | Connexion directe du shard 2 (migrations) |
-| `SHARD_1_DATABASE_URL`, `SHARD_2_DATABASE_URL` | Remplacent les fichiers pour un déploiement hébergé |
-| `SHARD_1_PROJECT_ID`, `SHARD_2_PROJECT_ID` | Identifiants affichés par l'API (valeurs par défaut : les deux projets) |
+| `SHARD_1_DATABASE_URL`, `SHARD_2_DATABASE_URL` | Remplacent les fichiers pour un déploiement hébergé (obligatoires pour le Worker) |
+| `SHARD_1_PROJECT_ID`, `SHARD_2_PROJECT_ID` | Identifiants affichés par l’API (valeurs par défaut : les deux projets) |
 | `PORT` | Port HTTP (8787 par défaut) |
 
-`.env.local`, `.env.shard2.local`, `.neon` et `dist/` ne sont pas versionnés.
-`.env.example` documente les variables.
+`.env.local`, `.env.shard2.local`, `.neon`, `dist/`, `dist-worker/`, `.secret-*` et
+`.site-id` ne sont pas versionnés. `.env.example` documente les variables.
 
 ## Endpoints
 
 | Méthode | Chemin | Description |
 | --- | --- | --- |
-| `GET` | `/` | Nom de l'API et liste des routes |
-| `GET` | `/health` | État, latence et nombre d'enregistrements des deux serveurs Neon |
+| `GET` | `/` | Nom de l’API, TTL et liste des routes |
+| `GET` | `/health` | État, latence, nombre d’enregistrements et de signalements actifs des deux shards |
 | `GET` | `/shards` | Stratégie et état des shards |
 | `POST` | `/records` | Crée un enregistrement sur le shard calculé depuis son `id` |
 | `GET` | `/records/:id` | Lit un enregistrement sur son shard |
 | `GET` | `/records?limit=50` | Fusionne les enregistrements des shards (limite 1 à 200) |
 | `DELETE` | `/records/:id` | Supprime un enregistrement sur son shard |
+| `GET` | `/reports?limit=200` | Fusionne les signalements actifs des deux shards (limite 1 à 200), les plus récents d’abord |
+| `POST` | `/reports` | Crée un signalement 24 h (identifiant `report-<uuid>`) |
+| `POST` | `/reports/:id/confirm` | Incrémente les confirmations sans changer `expiresAt` |
+| `DELETE` | `/reports/:id` | Supprime un signalement sur son shard |
+
+### Enregistrements
 
 `POST /records` accepte `{ "id"?: string, "kind"?: string, "payload"?: any }`. Sans `id`,
-un UUID est généré. La réponse `201` contient l'enregistrement et `shard` :
+un UUID est généré. La réponse `201` contient l’enregistrement et `shard` :
 
 ```json
 {
@@ -88,38 +107,85 @@ un UUID est généré. La réponse `201` contient l'enregistrement et `shard` :
 ```
 
 Un identifiant déjà présent renvoie `409`. `GET /records/:id` et `DELETE /records/:id`
-renvoient `404` si l'enregistrement n'existe pas sur le shard assigné.
+renvoient `404` si l’enregistrement n’existe pas sur le shard assigné.
+
+### Signalements
+
+`POST /reports` accepte `{ "type": "jam" | "police" | "accident" | "hazard" | "construction" | "closure" | "pothole" | "fuel", "lat": number, "lng": number, "area"?: string }` (les identifiants de `src/data/reports.ts` : trafic, police, accident, danger, travaux, route barrée, nid-de-poule, carburant).
+Les coordonnées sont validées (`-90..90`, `-180..180`) et `area` est limitée à 160
+caractères. Réponse `201` :
+
+```json
+{
+  "report": {
+    "id": "report-2f0c9a1e-7b3d-4a5e-9c1f-1234567890ab",
+    "type": "pothole",
+    "lat": 48.8566,
+    "lng": 2.3522,
+    "area": "Rue de Rivoli",
+    "confirmations": 1,
+    "createdAt": "2026-12-28T15:00:00.000Z",
+    "updatedAt": "2026-12-28T15:00:00.000Z",
+    "expiresAt": "2026-12-29T15:00:00.000Z",
+    "shard": { "name": "shard-1", "projectId": "muddy-silence-08456421" }
+  }
+}
+```
+
+`POST /reports/:id/confirm` renvoie le signalement avec `confirmations` incrémenté.
+`DELETE /reports/:id` renvoie `{ "deleted": true, "id": "...", "shard": { ... } }`. Un
+signalement expiré ou inconnu renvoie `404` (`Report introuvable ou expiré.`).
 
 ```bash
 curl -s http://localhost:8787/health
-curl -s -X POST http://localhost:8787/records \
+curl -s -X POST http://localhost:8787/reports \
   -H 'Content-Type: application/json' \
-  -d '{"id":"demo-1","kind":"report","payload":{"lat":48.8566,"lng":2.3522}}'
-curl -s http://localhost:8787/records/demo-1
-curl -s 'http://localhost:8787/records?limit=20'
-curl -s -X DELETE http://localhost:8787/records/demo-1
+  -d '{"type":"pothole","lat":48.8566,"lng":2.3522,"area":"Rue de Rivoli"}'
+curl -s 'http://localhost:8787/reports?limit=200'
+curl -s -X POST http://localhost:8787/reports/<id>/confirm
+curl -s -X DELETE http://localhost:8787/reports/<id>
 ```
+
+## Déploiement Cloudflare Worker (Sites)
+
+L’API publique du site GitHub Pages est déployée sur Freebuff Sites (environnement
+`preview`) : <https://goodny-gps-api-cyvq2o-preview.freebuff.site>. Le site utilise
+`VITE_REPORTS_API_URL` si elle est définie (fichier local `.env.production`, non versionné),
+sinon cette URL publique par défaut.
+
+```bash
+npm run build:worker   # bundle dist-worker/worker.js (esbuild)
+```
+
+Le manifeste `site-manifest.json` pointe sur `dist-worker/worker.js`. Les secrets
+`SHARD_1_DATABASE_URL` et `SHARD_2_DATABASE_URL` sont définis dans les réglages Sites de
+l’environnement `preview` (jamais dans le dépôt). Le déploiement Sites se fait ensuite avec
+ce manifeste. L’environnement `production` du site API n’est pas publié.
 
 ## Vérification effectuée
 
-- `npm run migrate` : `001_create_records.sql` appliqué sur `shard-1` et `shard-2`.
-- `GET /health` : `200`, les deux serveurs répondent `status: "ok"`.
-- 8 `POST /records` : 4 enregistrements sur `shard-1` (muddy-silence-08456421) et
-  4 sur `shard-2` (green-wildflower-79069269).
-- `GET /records/:id` : chaque identifiant est relu sur le même shard ; doublon refusé
-  en `409` ; `GET /records?limit=20` fusionne les deux shards ; `DELETE` puis `GET`
-  renvoient `200` puis `404`.
-- Lecture directe avec `pg` : 3 lignes restantes sur chaque base avant le nettoyage
-  final des enregistrements de test.
-- `npx neon deploy` n'a pas pu s'exécuter : aucune clé API Neon n'était disponible dans
-  cet environnement. Les migrations ont été appliquées directement sur les deux bases
-  avec les URL de connexion fournies, sans les écrire dans le dépôt.
+- `npm run migrate` : `001_create_records.sql` et `002_create_reports.sql` appliqués sur
+  `shard-1` et `shard-2`.
+- `npm run build` (Node) et `npm run build:worker` (Worker) : OK.
+- `GET /health` sur le Worker public : `200`, `shard-1` et `shard-2` en `status: "ok"`.
+- Test réel Worker + Neon : création `201` (shard 1, TTL 24 h), liste `200`, confirmation
+  `200` (`confirmations: 2`, `expiresAt` inchangé), suppression `200`, puis `404`.
+- Test réel API Node + Neon : création, confirmation, validation `400`, suppression
+  `200`/`404`/`404`, signal expiré exclu de la liste, confirmation expirée `404` et ligne
+  supprimée, aucun signalement de test restant.
+- `build:worker` et le Worker ont été testés hors Cloudflare avec le pilote HTTP Neon, puis
+  en ligne sur l’URL preview.
 
 ## Limites actuelles
 
-- L'API est publique, sans authentification, avec CORS ouvert à toutes les origines.
-  Ajouter une vérification de jeton avant d'y stocker des données privées.
-- La répartition se fait à l'écriture par hachage de l'identifiant ; il n'y a pas de
-  rééquilibrage automatique des enregistrements déjà écrits.
-- Un déploiement hébergé hors Neon doit fournir `SHARD_1_DATABASE_URL` et
+- L’API est publique, sans authentification, avec CORS ouvert à toutes les origines.
+  Ajouter une vérification de jeton et une limitation de débit avant d’y stocker des données
+  privées ou en cas d’abus.
+- La répartition se fait à l’écriture par hachage de l’identifiant ; il n’y a pas de
+  rééquilibrage automatique des enregistrements déjà écrits. La purge des signalements
+  expirés côté Worker est opportuniste (à chaque lecture ou création).
+- Un déploiement hébergé doit fournir `SHARD_1_DATABASE_URL` et
   `SHARD_2_DATABASE_URL` (et leurs variantes `_UNPOOLED` pour les migrations).
+- L’URL publique actuelle est celle de l’environnement `preview` Sites ; pour une URL de
+  production durable, publier l’environnement `production` du site API puis mettre à jour
+  `VITE_REPORTS_API_URL` et rebuild le site.

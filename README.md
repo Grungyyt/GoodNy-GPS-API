@@ -149,7 +149,7 @@ curl -s -X DELETE http://localhost:8787/reports/<id>
 ## Déploiement Cloudflare Worker (Sites)
 
 L’API publique du site GitHub Pages est déployée sur Freebuff Sites (environnement
-`preview`) : <https://goodny-gps-api-cyvq2o-preview.freebuff.site>. Le site utilise
+`production`) : <https://goodny-gps-api-cyvq2o.freebuff.site>. Le site utilise
 `VITE_REPORTS_API_URL` si elle est définie (fichier local `.env.production`, non versionné),
 sinon cette URL publique par défaut.
 
@@ -159,15 +159,15 @@ npm run build:worker   # bundle dist-worker/worker.js (esbuild)
 
 Le manifeste `site-manifest.json` pointe sur `dist-worker/worker.js`. Les secrets
 `SHARD_1_DATABASE_URL` et `SHARD_2_DATABASE_URL` sont définis dans les réglages Sites de
-l’environnement `preview` (jamais dans le dépôt). Le déploiement Sites se fait ensuite avec
-ce manifeste. L’environnement `production` du site API n’est pas publié.
+l’environnement `production` (jamais dans le dépôt). Le déploiement Sites se fait ensuite avec
+ce manifeste. L’environnement `production` du site API est publié.
 
 ## Vérification effectuée
 
 - `npm run migrate` : `001_create_records.sql` et `002_create_reports.sql` appliqués sur
   `shard-1` et `shard-2`.
 - `npm run build` (Node) et `npm run build:worker` (Worker) : OK.
-- `GET /health` sur le Worker public : `200`, `shard-1` et `shard-2` en `status: "ok"`.
+- `GET /health` sur le Worker public de production : `200`, `shard-1` et `shard-2` en `status: "ok"`.
 - Test réel Worker + Neon : création `201` (shard 1, TTL 24 h), liste `200`, confirmation
   `200` (`confirmations: 2`, `expiresAt` inchangé), suppression `200`, puis `404`.
 - Test réel API Node + Neon : création, confirmation, validation `400`, suppression
@@ -186,6 +186,4 @@ ce manifeste. L’environnement `production` du site API n’est pas publié.
   expirés côté Worker est opportuniste (à chaque lecture ou création).
 - Un déploiement hébergé doit fournir `SHARD_1_DATABASE_URL` et
   `SHARD_2_DATABASE_URL` (et leurs variantes `_UNPOOLED` pour les migrations).
-- L’URL publique actuelle est celle de l’environnement `preview` Sites ; pour une URL de
-  production durable, publier l’environnement `production` du site API puis mettre à jour
-  `VITE_REPORTS_API_URL` et rebuild le site.
+- L’URL publique actuelle est celle de l’environnement `production` Sites.

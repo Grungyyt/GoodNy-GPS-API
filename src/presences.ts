@@ -38,9 +38,9 @@ function isoDate(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
 
-/** Arrondit une coordonnée à 3 décimales (environ 110 m) pour protéger la vie privée. */
+/** Arrondit une coordonnée à 6 décimales (environ 10 cm) pour garder une position très précise. */
 export function roundCoord(value: number): number {
-  return Math.round(value * 1000) / 1000;
+  return Math.round(value * 1_000_000) / 1_000_000;
 }
 
 function haversineMeters(aLat: number, aLng: number, bLat: number, bLng: number): number {
@@ -72,7 +72,7 @@ export async function cleanupExpiredPresences(shards: Shard[]): Promise<void> {
   );
 }
 
-/** Crée ou renouvelle une présence (position arrondie à 3 décimales). */
+/** Crée ou renouvelle une présence (position précise, 6 décimales). */
 export async function upsertPresence(
   shards: Shard[],
   input: PresenceInput,

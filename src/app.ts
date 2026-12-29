@@ -439,7 +439,7 @@ export function createApp(shards: Shard[], options: AppOptions = {}): Hono {
     return c.json({ deleted: true, id, shard: shardMeta(shard) });
   });
 
-  // --- Personnes à proximité : présence éphémère, position arrondie ---
+  // --- Personnes à proximité : présence éphémère, position précise ---
 
   app.post('/presence', async (c) => {
     const parsed = await readValidatedJson(c, MAX_PRESENCE_BODY_BYTES, parsePresenceInput);

@@ -39,7 +39,7 @@ Le même code de routes tourne :
   Node. Confirmer ou supprimer un signalement expiré renvoie `404` et supprime la ligne.
 - **Personnes à proximité** : présence éphémère et anonyme. `POST /presence` enregistre
   un identifiant `presence-<uuid>`, l’humeur (`happy`, `chill`, `speedy`, `star`) et la
-  position **arrondie à 3 décimales** (environ 110 m) ; `expires_at = now() + 5 minutes`,
+  position **précise à 6 décimales** (environ 10 cm) ; `expires_at = now() + 5 minutes`,
   repoussé à chaque battement de cœur. `GET /presence` renvoie les présences actives dans
   un rayon (3 km par défaut, 100 m à 10 km), triées par distance, 50 maximum, sans
   l’identifiant `exclude` (soi-même). `DELETE /presence/:id` retire la présence. Les
@@ -122,7 +122,7 @@ Variables lues par l’API :
 | `POST` | `/reports` | Crée un signalement 24 h (identifiant `report-<uuid>`) |
 | `POST` | `/reports/:id/confirm` | Incrémente les confirmations sans changer `expiresAt` |
 | `DELETE` | `/reports/:id` | Supprime un signalement sur son shard |
-| `POST` | `/presence` | Crée ou renouvelle une présence 5 min (position arrondie à 3 décimales) |
+| `POST` | `/presence` | Crée ou renouvelle une présence 5 min (position précise à 6 décimales) |
 | `GET` | `/presence?lat=&lng=&radius=&exclude=` | Liste les présences actives autour d’un point |
 | `DELETE` | `/presence/:id` | Retire une présence |
 | `WS` | `/ws/presence` | WebSocket temps réel : `update` puis `nearby`, `leave` |
@@ -221,7 +221,7 @@ ce manifeste. L’environnement `production` du site API est publié.
 
 ### Présence
 
-`POST /presence` accepte `{ "id": "presence-<uuid>", "mood": "happy" | "chill" | "speedy" | "star", "lat": number, "lng": number }`. La position est arrondie à 3 décimales (environ 110 m) avant stockage. Réponse `200` : `{ "presence": { ... }, "ttlSeconds": 300 }`.
+`POST /presence` accepte `{ "id": "presence-<uuid>", "mood": "happy" | "chill" | "speedy" | "star", "lat": number, "lng": number }`. La position est conservée avec 6 décimales (environ 10 cm) avant stockage. Réponse `200` : `{ "presence": { ... }, "ttlSeconds": 300 }`.
 `GET /presence?lat=&lng=&radius=&exclude=` renvoie `{ "count", "radius", "ttlSeconds", "presences": [{ "id", "mood", "lat", "lng", "updatedAt", "expiresAt", "distanceMeters" }] }`. `DELETE /presence/:id` renvoie `{ "deleted": true, "id": "...", "shard": {...} }` ou `404`. En WebSocket, `WS /ws/presence` accepte `{ "type": "update", "id", "mood", "lat", "lng", "radius"? }` et répond `{ "type": "nearby", ... }` (même format que `GET /presence`) ; `{ "type": "leave", "id" }` répond `{ "type": "left", "id" }`.
 
 ```bash
@@ -237,8 +237,8 @@ curl -s -X DELETE http://localhost:8787/presence/presence-2f0c9a1e-7b3d-4a5e-9c1
 - L’API est publique, sans authentification. CORS accepte le site GitHub Pages, les
   aperçus Freebuff et le développement local. La limite de débit par IP et la validation
   stricte réduisent les abus, mais une vérification de jeton reste nécessaire avant d’y
-  stocker des données privées. La présence est anonyme et arrondie à environ 110 m ; un
-  TTL de 5 minutes et la suppression à la désactivation limitent le partage.
+  stocker des données privées. La présence est anonyme et précise (6 décimales) ; un
+  TTL de 5 minutes, la suppression à la désactivation et l’interrupteur limitent le partage.
 - La répartition se fait à l’écriture par hachage de l’identifiant ; il n’y a pas de
   rééquilibrage automatique des enregistrements déjà écrits. La purge des signalements
   expirés côté Worker est opportuniste (à chaque lecture ou création).

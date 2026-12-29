@@ -39,7 +39,7 @@ function sendJson(socket: PresenceSocket, value: unknown): void {
  *
  * Le client envoie { type: "update", id, mood, lat, lng, radius? } à chaque
  * position ou toutes les 2 s. Le serveur enregistre la présence dans Neon
- * (position arrondie, TTL 5 min) et répond aussitôt avec la liste des
+ * (position précise à 6 décimales, TTL 5 min) et répond aussitôt avec la liste des
  * personnes autour : { type: "nearby", count, radius, presences }.
  * { type: "leave", id } retire la présence ; la fermeture du socket aussi.
  */

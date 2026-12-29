@@ -25,7 +25,8 @@ Le même code de routes tourne :
   réutilise les mêmes routes que le serveur Node.
 - **Schéma** : chaque serveur contient les tables `records` (`id`, `kind`, `payload` JSONB,
   `created_at`, `updated_at`), `reports` (`id`, `type`, `lat`, `lng`, `area`,
-  `confirmations`, `created_at`, `updated_at`, `expires_at`), `rate_limits` (`bucket`,
+  `confirmations`, `created_at`, `updated_at`, `expires_at`), `presences` (`id`, `mood`,
+  `lat`, `lng`, `created_at`, `updated_at`, `expires_at`), `rate_limits` (`bucket`,
   `window_start`, `count`, `updated_at`) et `schema_migrations`. Les migrations SQL sont
   dans `migrations/`.
 - **Répartition** : `POST /records` et `POST /reports` hachent l’identifiant et écrivent sur
@@ -36,9 +37,17 @@ Le même code de routes tourne :
   jamais la durée. Les signalements expirés sont ignorés par `GET /reports`, purgés à chaque
   `GET`/`POST /reports`, au démarrage de l’API Node et toutes les 5 minutes par un minuteur
   Node. Confirmer ou supprimer un signalement expiré renvoie `404` et supprime la ligne.
+- **Personnes à proximité** : présence éphémère et anonyme. `POST /presence` enregistre
+  un identifiant `presence-<uuid>`, l’humeur (`happy`, `chill`, `speedy`, `star`) et la
+  position **arrondie à 3 décimales** (environ 110 m) ; `expires_at = now() + 5 minutes`,
+  repoussé à chaque battement de cœur. `GET /presence` renvoie les présences actives dans
+  un rayon (3 km par défaut, 100 m à 10 km), triées par distance, 50 maximum, sans
+  l’identifiant `exclude` (soi-même). `DELETE /presence/:id` retire la présence. Les
+  présences expirées sont purgées à chaque lecture ou écriture et par le minuteur Node.
 - **Limite de débit** : compteurs partagés dans la table `rate_limits` des Neon, une ligne
   par IP hachée (SHA-256) et par type d’action : lecture `120` requêtes/min, création
-  `15` requêtes/5 min, confirmation ou retrait `60` requêtes/min. Au-delà, la réponse est
+  `15` requêtes/5 min, confirmation, retrait, présence ou retrait de présence `60`
+  requêtes/min. Au-delà, la réponse est
   `429` avec `Retry-After` et les en-têtes `RateLimit-Limit`, `RateLimit-Remaining` et
   `RateLimit-Reset`. Les IPv6 sont regroupées par préfixe `/64`. Le Worker lit
   `CF-Connecting-IP` et le serveur Node lit l’adresse de la socket, sans faire confiance
@@ -106,6 +115,9 @@ Variables lues par l’API :
 | `POST` | `/reports` | Crée un signalement 24 h (identifiant `report-<uuid>`) |
 | `POST` | `/reports/:id/confirm` | Incrémente les confirmations sans changer `expiresAt` |
 | `DELETE` | `/reports/:id` | Supprime un signalement sur son shard |
+| `POST` | `/presence` | Crée ou renouvelle une présence 5 min (position arrondie à 3 décimales) |
+| `GET` | `/presence?lat=&lng=&radius=&exclude=` | Liste les présences actives autour d’un point |
+| `DELETE` | `/presence/:id` | Retire une présence |
 
 ### Enregistrements
 
@@ -182,8 +194,9 @@ ce manifeste. L’environnement `production` du site API est publié.
 
 ## Vérification effectuée
 
-- `npm run migrate` : `001_create_records.sql`, `002_create_reports.sql` et
-  `003_create_rate_limits.sql` appliqués sur `shard-1` et `shard-2`.
+- `npm run migrate` : `001_create_records.sql`, `002_create_reports.sql`,
+  `003_create_rate_limits.sql` et `004_create_presences.sql` appliqués sur `shard-1` et
+  `shard-2`.
 - `npm run build` (Node) et `npm run build:worker` (Worker) : OK.
 - `GET /health` sur le Worker public de production : `200`, `shard-1` et `shard-2` en `status: "ok"`.
 - Test réel Worker + Neon : création `201` (shard 1, TTL 24 h), liste `200`, confirmation
@@ -198,12 +211,26 @@ ce manifeste. L’environnement `production` du site API est publié.
 - `build:worker` et le Worker ont été testés hors Cloudflare avec le pilote HTTP Neon, puis
   en ligne sur l’URL preview.
 
+### Présence
+
+`POST /presence` accepte `{ "id": "presence-<uuid>", "mood": "happy" | "chill" | "speedy" | "star", "lat": number, "lng": number }`. La position est arrondie à 3 décimales (environ 110 m) avant stockage. Réponse `200` : `{ "presence": { ... }, "ttlSeconds": 300 }`.
+`GET /presence?lat=&lng=&radius=&exclude=` renvoie `{ "count", "radius", "ttlSeconds", "presences": [{ "id", "mood", "lat", "lng", "updatedAt", "expiresAt", "distanceMeters" }] }`. `DELETE /presence/:id` renvoie `{ "deleted": true, "id": "...", "shard": {...} }` ou `404`.
+
+```bash
+curl -s -X POST http://localhost:8787/presence \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"presence-2f0c9a1e-7b3d-4a5e-9c1f-1234567890ab","mood":"happy","lat":48.8566,"lng":2.3522}'
+curl -s 'http://localhost:8787/presence?lat=48.8566&lng=2.3522&radius=5000'
+curl -s -X DELETE http://localhost:8787/presence/presence-2f0c9a1e-7b3d-4a5e-9c1f-1234567890ab
+```
+
 ## Limites actuelles
 
 - L’API est publique, sans authentification. CORS accepte le site GitHub Pages, les
   aperçus Freebuff et le développement local. La limite de débit par IP et la validation
   stricte réduisent les abus, mais une vérification de jeton reste nécessaire avant d’y
-  stocker des données privées.
+  stocker des données privées. La présence est anonyme et arrondie à environ 110 m ; un
+  TTL de 5 minutes et la suppression à la désactivation limitent le partage.
 - La répartition se fait à l’écriture par hachage de l’identifiant ; il n’y a pas de
   rééquilibrage automatique des enregistrements déjà écrits. La purge des signalements
   expirés côté Worker est opportuniste (à chaque lecture ou création).

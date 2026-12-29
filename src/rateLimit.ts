@@ -26,9 +26,13 @@ function classifyRequest(method: string, path: string): RateLimitKind | null {
   if (upper === 'POST' && (path === '/reports' || path === '/records')) {
     return 'create';
   }
+  // Le battement de cœur de présence est une mise à jour périodique (30 s).
+  if (upper === 'POST' && path === '/presence') return 'modify';
   if (
     (upper === 'POST' || upper === 'DELETE') &&
-    (path.startsWith('/reports/') || path.startsWith('/records/'))
+    (path.startsWith('/reports/') ||
+      path.startsWith('/records/') ||
+      path.startsWith('/presence/'))
   ) {
     return 'modify';
   }

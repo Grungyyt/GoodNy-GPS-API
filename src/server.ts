@@ -1,6 +1,6 @@
 import { serve } from '@hono/node-server';
 import { getConnInfo } from '@hono/node-server/conninfo';
-import { cleanupExpiredReports, createApp } from './app.js';
+import { cleanupExpiredReports, cleanupExpiredPresences, createApp } from './app.js';
 import { config } from './config.js';
 import { createShards } from './db.js';
 
@@ -9,11 +9,15 @@ const app = createApp(shards, {
   getClientIp: (c) => getConnInfo(c).remote.address ?? 'unknown',
 });
 
-// Purge régulière des signalements de plus de 24 h, même sans requête entrante.
+// Purge régulière des signalements de plus de 24 h et des présences expirées.
+void cleanupExpiredPresences(shards);
 void cleanupExpiredReports(shards);
 const cleanupTimer = setInterval(() => {
-  void cleanupExpiredReports(shards).catch((error) => {
-    console.error('Purge des signalements expirés impossible :', error);
+  void Promise.all([
+    cleanupExpiredReports(shards),
+    cleanupExpiredPresences(shards),
+  ]).catch((error) => {
+    console.error('Purge des données expirées impossible :', error);
   });
 }, 5 * 60 * 1000);
 cleanupTimer.unref();

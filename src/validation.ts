@@ -2,6 +2,8 @@ import type { Context } from 'hono';
 
 /** Taille maximale d'un corps JSON de signalement (les signalements sont très petits). */
 export const MAX_REPORT_BODY_BYTES = 4 * 1024;
+/** Taille maximale d'un corps JSON de présence (identifiant, humeur, position). */
+export const MAX_PRESENCE_BODY_BYTES = 1024;
 /** Taille maximale d'un corps JSON d'enregistrement générique. */
 export const MAX_RECORD_BODY_BYTES = 64 * 1024;
 /** Longueur maximale du lieu associé à un signalement. */
@@ -19,6 +21,9 @@ const REPORT_TYPES = new Set([
 ]);
 const REPORT_ID_PATTERN =
   /^report-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MOODS = new Set(['happy', 'chill', 'speedy', 'star']);
+const PRESENCE_ID_PATTERN =
+  /^presence-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type ValidationResult<T> =
   | { ok: true; value: T }
@@ -35,6 +40,13 @@ export interface ReportInput {
   lat: number;
   lng: number;
   area: string;
+}
+
+export interface PresenceInput {
+  id: string;
+  mood: string;
+  lat: number;
+  lng: number;
 }
 
 function fail<T>(error: string, status: 400 | 413 | 415 = 400): ValidationResult<T> {
@@ -207,6 +219,34 @@ export function parseReportInput(input: Record<string, unknown>): ValidationResu
 /** Vrai si l'identifiant correspond au format généré par l'API. */
 export function isValidReportId(id: string): boolean {
   return REPORT_ID_PATTERN.test(id);
+}
+
+export function parsePresenceInput(input: Record<string, unknown>): ValidationResult<PresenceInput> {
+  const unknownField = findUnknownField(input, ['id', 'mood', 'lat', 'lng']);
+  if (unknownField) return fail(`Champ inconnu : « ${unknownField} ».`);
+
+  const id = input.id;
+  if (typeof id !== 'string' || !isValidPresenceId(id)) {
+    return fail('« id » doit être un identifiant de présence valide (presence-<uuid>).');
+  }
+  const mood = input.mood;
+  if (typeof mood !== 'string' || !MOODS.has(mood)) {
+    return fail('Humeur inconnue.');
+  }
+  const lat = input.lat;
+  const lng = input.lng;
+  if (typeof lat !== 'number' || !Number.isFinite(lat) || lat < -90 || lat > 90) {
+    return fail('« lat » doit être une latitude valide entre -90 et 90.');
+  }
+  if (typeof lng !== 'number' || !Number.isFinite(lng) || lng < -180 || lng > 180) {
+    return fail('« lng » doit être une longitude valide entre -180 et 180.');
+  }
+  return { ok: true, value: { id, mood, lat, lng } };
+}
+
+/** Vrai si l'identifiant correspond au format d'une présence. */
+export function isValidPresenceId(id: string): boolean {
+  return PRESENCE_ID_PATTERN.test(id);
 }
 
 /** Vrai si un identifiant d'enregistrement générique est acceptable. */

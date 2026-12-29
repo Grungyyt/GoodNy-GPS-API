@@ -58,9 +58,9 @@ Le même code de routes tourne :
   inconnus et les caractères de contrôle sont refusés ; `area` est ramenée à 160
   caractères au maximum ; les identifiants de signalement doivent avoir le format
   `report-<uuid>`.
-- **CORS** : les requêtes navigateur sont acceptées depuis le site GitHub Pages, les
-  aperçus Freebuff (`goodny-gps-*.freebuff.site`) et le développement local
-  (`localhost`).
+- **CORS** : les requêtes navigateur sont acceptées depuis le domaine personnalisé
+  `https://goodny.vth-mc.fr`, le site GitHub Pages `grungyyt.github.io`, les aperçus
+  Freebuff (`goodny-gps-*.freebuff.site`) et le développement local (`localhost`).
 - **Résilience** : `GET /health` teste les deux bases, renvoie le nombre de signalements
   actifs et `503` si l’une ne répond pas.
 

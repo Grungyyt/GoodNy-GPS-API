@@ -88,6 +88,7 @@ interface ApiReport {
 
 /** Origines navigateur autorisées : site GitHub Pages, aperçus Freebuff et développement local. */
 const ALLOWED_ORIGIN_PATTERNS = [
+  /^https:\/\/goodny\.vth-mc\.fr$/,
   /^https:\/\/grungyyt\.github\.io$/,
   /^https:\/\/goodny-gps-[a-z0-9-]+\.freebuff\.site$/,
   /^https?:\/\/localhost(?::\d+)?$/,

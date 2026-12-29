@@ -44,6 +44,13 @@ Le même code de routes tourne :
   un rayon (3 km par défaut, 100 m à 10 km), triées par distance, 50 maximum, sans
   l’identifiant `exclude` (soi-même). `DELETE /presence/:id` retire la présence. Les
   présences expirées sont purgées à chaque lecture ou écriture et par le minuteur Node.
+- **WebSocket temps réel** : `WS /ws/presence` (même Worker et même port que l’API). Le
+  client envoie `{ "type": "update", "id", "mood", "lat", "lng", "radius"? }` toutes
+  les 2 s ; le serveur enregistre la présence dans Neon (si la position ou l’humeur change,
+  sinon au moins toutes les 25 s) et répond aussitôt `{ "type": "nearby", "count",
+  "radius", "ttlSeconds", "presences" }`. `{ "type": "leave", "id" }` et la fermeture du
+  socket retirent la présence. Messages limités à 512 octets, 12 messages en réserve et
+  1,5 par seconde en continu. Les origines non autorisées sont refusées (`403`).
 - **Limite de débit** : compteurs partagés dans la table `rate_limits` des Neon, une ligne
   par IP hachée (SHA-256) et par type d’action : lecture `120` requêtes/min, création
   `15` requêtes/5 min, confirmation, retrait, présence ou retrait de présence `60`
@@ -118,6 +125,7 @@ Variables lues par l’API :
 | `POST` | `/presence` | Crée ou renouvelle une présence 5 min (position arrondie à 3 décimales) |
 | `GET` | `/presence?lat=&lng=&radius=&exclude=` | Liste les présences actives autour d’un point |
 | `DELETE` | `/presence/:id` | Retire une présence |
+| `WS` | `/ws/presence` | WebSocket temps réel : `update` puis `nearby`, `leave` |
 
 ### Enregistrements
 
@@ -214,7 +222,7 @@ ce manifeste. L’environnement `production` du site API est publié.
 ### Présence
 
 `POST /presence` accepte `{ "id": "presence-<uuid>", "mood": "happy" | "chill" | "speedy" | "star", "lat": number, "lng": number }`. La position est arrondie à 3 décimales (environ 110 m) avant stockage. Réponse `200` : `{ "presence": { ... }, "ttlSeconds": 300 }`.
-`GET /presence?lat=&lng=&radius=&exclude=` renvoie `{ "count", "radius", "ttlSeconds", "presences": [{ "id", "mood", "lat", "lng", "updatedAt", "expiresAt", "distanceMeters" }] }`. `DELETE /presence/:id` renvoie `{ "deleted": true, "id": "...", "shard": {...} }` ou `404`.
+`GET /presence?lat=&lng=&radius=&exclude=` renvoie `{ "count", "radius", "ttlSeconds", "presences": [{ "id", "mood", "lat", "lng", "updatedAt", "expiresAt", "distanceMeters" }] }`. `DELETE /presence/:id` renvoie `{ "deleted": true, "id": "...", "shard": {...} }` ou `404`. En WebSocket, `WS /ws/presence` accepte `{ "type": "update", "id", "mood", "lat", "lng", "radius"? }` et répond `{ "type": "nearby", ... }` (même format que `GET /presence`) ; `{ "type": "leave", "id" }` répond `{ "type": "left", "id" }`.
 
 ```bash
 curl -s -X POST http://localhost:8787/presence \

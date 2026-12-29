@@ -4,6 +4,16 @@ import type { Shard } from './db.js';
 import { createRateLimitMiddleware } from './rateLimit.js';
 import { shardIndexForKey } from './sharding.js';
 import {
+  cleanupExpiredPresences,
+  deletePresenceRecord,
+  findNearbyPresences,
+  NEARBY_DEFAULT_RADIUS_METERS,
+  NEARBY_MAX_RADIUS_METERS,
+  PRESENCE_TTL_SECONDS,
+  upsertPresence,
+  type ApiPresence,
+} from './presences.js';
+import {
   isValidPresenceId,
   isValidRecordId,
   isValidReportId,
@@ -41,29 +51,6 @@ interface ShardMeta {
   projectId: string;
 }
 
-interface PresenceRow {
-  id: string;
-  mood: string;
-  lat: number;
-  lng: number;
-  created_at: Date | string;
-  updated_at: Date | string;
-  expires_at: Date | string;
-}
-
-interface ApiPresence {
-  id: string;
-  mood: string;
-  lat: number;
-  lng: number;
-  updatedAt: string;
-  expiresAt: string;
-}
-
-interface NearbyPresence extends ApiPresence {
-  distanceMeters: number;
-}
-
 interface ApiRecord {
   id: string;
   kind: string;
@@ -95,7 +82,7 @@ const ALLOWED_ORIGIN_PATTERNS = [
   /^https?:\/\/127\.0\.0\.1(?::\d+)?$/,
 ];
 
-function isAllowedOrigin(origin: string): boolean {
+export function isAllowedOrigin(origin: string): boolean {
   return ALLOWED_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin));
 }
 
@@ -106,15 +93,6 @@ export interface AppOptions {
 
 /** Durée de vie d'un signalement : 24 heures après sa création. */
 export const REPORT_TTL_HOURS = 24;
-
-/** Durée de vie d'une présence : 5 minutes sans battement de cœur. */
-export const PRESENCE_TTL_SECONDS = 300;
-export const NEARBY_DEFAULT_RADIUS_METERS = 3000;
-export const NEARBY_MAX_RADIUS_METERS = 10000;
-const NEARBY_RESULT_LIMIT = 50;
-const NEARBY_QUERY_LIMIT = 200;
-
-const PRESENCE_COLUMNS = 'id, mood, lat, lng, created_at, updated_at, expires_at';
 
 const REPORT_COLUMNS =
   'id, type, lat, lng, area, confirmations, created_at, updated_at, expires_at';
@@ -151,40 +129,6 @@ function toApiReport(shard: ShardMeta, row: ReportRow): ApiReport {
 
 function shardMeta(shard: Shard): ShardMeta {
   return { name: shard.name, projectId: shard.projectId };
-}
-
-/** Arrondit une coordonnée à 3 décimales (environ 110 m) pour protéger la vie privée. */
-function roundCoord(value: number): number {
-  return Math.round(value * 1000) / 1000;
-}
-
-function haversineMeters(aLat: number, aLng: number, bLat: number, bLng: number): number {
-  const toRad = (degrees: number) => (degrees * Math.PI) / 180;
-  const dLat = toRad(bLat - aLat);
-  const dLng = toRad(bLng - aLng);
-  const lat1 = toRad(aLat);
-  const lat2 = toRad(bLat);
-  const h =
-    Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
-  return 2 * 6_371_000 * Math.asin(Math.min(1, Math.sqrt(h)));
-}
-
-function toApiPresence(row: PresenceRow): ApiPresence {
-  return {
-    id: row.id,
-    mood: row.mood,
-    lat: Number(row.lat),
-    lng: Number(row.lng),
-    updatedAt: isoDate(row.updated_at),
-    expiresAt: isoDate(row.expires_at),
-  };
-}
-
-/** Supprime les présences expirées (plus de 5 minutes sans battement de cœur). */
-export async function cleanupExpiredPresences(shards: Shard[]): Promise<void> {
-  await Promise.allSettled(
-    shards.map((shard) => shard.pool.query('DELETE FROM presences WHERE expires_at <= now()')),
-  );
 }
 
 /** Supprime les signalements expirés sur tous les serveurs. */
@@ -274,6 +218,7 @@ export function createApp(shards: Shard[], options: AppOptions = {}): Hono {
         sharePresence: 'POST /presence',
         nearbyPresences: 'GET /presence?lat=&lng=&radius=&exclude=',
         deletePresence: 'DELETE /presence/:id',
+        presenceSocket: 'WS /ws/presence',
       },
     }),
   );
@@ -499,24 +444,8 @@ export function createApp(shards: Shard[], options: AppOptions = {}): Hono {
   app.post('/presence', async (c) => {
     const parsed = await readValidatedJson(c, MAX_PRESENCE_BODY_BYTES, parsePresenceInput);
     if (!parsed.ok) return c.json({ error: parsed.error }, parsed.status);
-    const { id, mood, lat, lng } = parsed.value;
-    const shard = shards[shardIndexForKey(id, shards.length)]!;
-    const result = await shard.pool.query<PresenceRow>(
-      `INSERT INTO presences (id, mood, lat, lng, expires_at)
-       VALUES ($1, $2, $3, $4, now() + ($5 * interval '1 second'))
-       ON CONFLICT (id) DO UPDATE SET
-         mood = EXCLUDED.mood,
-         lat = EXCLUDED.lat,
-         lng = EXCLUDED.lng,
-         updated_at = now(),
-         expires_at = EXCLUDED.expires_at
-       RETURNING ${PRESENCE_COLUMNS}`,
-      [id, mood, roundCoord(lat), roundCoord(lng), PRESENCE_TTL_SECONDS],
-    );
-    return c.json({
-      presence: toApiPresence(result.rows[0]!),
-      ttlSeconds: PRESENCE_TTL_SECONDS,
-    });
+    const presence: ApiPresence = await upsertPresence(shards, parsed.value);
+    return c.json({ presence, ttlSeconds: PRESENCE_TTL_SECONDS });
   });
 
   app.get('/presence', async (c) => {
@@ -562,49 +491,7 @@ export function createApp(shards: Shard[], options: AppOptions = {}): Hono {
     // Purge opportuniste : une présence sans battement de cœur depuis 5 min disparaît.
     await cleanupExpiredPresences(shards);
 
-    const centerLat = roundCoord(lat);
-    const centerLng = roundCoord(lng);
-    const latDelta = radius / 111_320 + 0.001;
-    const lngDelta =
-      radius / (111_320 * Math.max(0.01, Math.cos((centerLat * Math.PI) / 180))) + 0.001;
-
-    const perShard = await Promise.all(
-      shards.map(async (shard) => {
-        const result = await shard.pool.query<PresenceRow>(
-          `SELECT ${PRESENCE_COLUMNS}
-           FROM presences
-           WHERE expires_at > now()
-             AND lat BETWEEN $1 AND $2
-             AND lng BETWEEN $3 AND $4
-           ORDER BY updated_at DESC
-           LIMIT $5`,
-          [
-            centerLat - latDelta,
-            centerLat + latDelta,
-            centerLng - lngDelta,
-            centerLng + lngDelta,
-            NEARBY_QUERY_LIMIT,
-          ],
-        );
-        return result.rows;
-      }),
-    );
-
-    const presences: NearbyPresence[] = perShard
-      .flat()
-      .filter((row) => row.id !== exclude)
-      .map((row) => {
-        const presence = toApiPresence(row);
-        return {
-          ...presence,
-          distanceMeters: Math.round(
-            haversineMeters(centerLat, centerLng, presence.lat, presence.lng),
-          ),
-        };
-      })
-      .filter((presence) => presence.distanceMeters <= radius)
-      .sort((a, b) => a.distanceMeters - b.distanceMeters || a.id.localeCompare(b.id))
-      .slice(0, NEARBY_RESULT_LIMIT);
+    const presences = await findNearbyPresences(shards, { lat, lng, radius, exclude });
 
     return c.json({
       count: presences.length,
@@ -619,17 +506,15 @@ export function createApp(shards: Shard[], options: AppOptions = {}): Hono {
     if (!id || !isValidPresenceId(id)) {
       return c.json({ error: 'Identifiant de présence invalide.' }, 400);
     }
-    const shard = shards[shardIndexForKey(id, shards.length)]!;
-    const result = await shard.pool.query<{ id: string }>(
-      'DELETE FROM presences WHERE id = $1 RETURNING id',
-      [id],
-    );
-    if (result.rowCount === 0) {
+    const deleted = await deletePresenceRecord(shards, id);
+    if (!deleted) {
+      const shard = shards[shardIndexForKey(id, shards.length)]!;
       return c.json(
         { error: 'Présence introuvable sur le serveur assigné.', shard: shard.name },
         404,
       );
     }
+    const shard = shards[shardIndexForKey(id, shards.length)]!;
     return c.json({ deleted: true, id, shard: shardMeta(shard) });
   });
 
